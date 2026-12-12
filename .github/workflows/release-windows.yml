@@ -1,0 +1,87 @@
+name: NOVA Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish Windows updater
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Extract NOVA source archive
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:GITHUB_WORKSPACE 'NOVA_Updater_Test_Source.zip'
+          if (!(Test-Path -LiteralPath $archive)) {
+            throw 'NOVA_Updater_Test_Source.zip is missing from the repository root.'
+          }
+          $extract = Join-Path $env:RUNNER_TEMP 'nova-source'
+          if (Test-Path -LiteralPath $extract) {
+            Remove-Item -LiteralPath $extract -Recurse -Force
+          }
+          New-Item -ItemType Directory -Path $extract | Out-Null
+          Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+          Get-ChildItem -LiteralPath $extract -Force | Copy-Item -Destination $env:GITHUB_WORKSPACE -Recurse -Force
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Ensure npm 11 is available for install-script approvals
+        shell: pwsh
+        run: |
+          npm install --global npm@11
+          if ($LASTEXITCODE -ne 0) { throw 'Could not install npm 11.' }
+          npm --version
+
+      - name: Set app version from release tag
+        shell: pwsh
+        run: |
+          $tag = '${{ github.ref_name }}'
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Invalid release tag: $tag. Expected vMAJOR.MINOR.PATCH."
+          }
+          $version = $Matches[1]
+          $packagePath = Join-Path $env:GITHUB_WORKSPACE 'package.json'
+          $package = Get-Content -LiteralPath $packagePath -Raw -Encoding UTF8 | ConvertFrom-Json
+          $package.version = $version
+          $package | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath $packagePath -Encoding UTF8
+          Write-Host "Building NOVA version $version"
+
+      - name: Install project dependencies
+        shell: pwsh
+        run: |
+          npm install --include=dev --no-audit --no-fund
+          if ($LASTEXITCODE -ne 0) { throw 'npm install failed.' }
+
+      - name: Approve and rebuild required install scripts
+        shell: pwsh
+        run: |
+          npm install-scripts approve electron
+          if ($LASTEXITCODE -ne 0) { throw 'Could not approve Electron install script.' }
+          npm install-scripts approve electron-winstaller
+          if ($LASTEXITCODE -ne 0) { throw 'Could not approve electron-winstaller install script.' }
+          npm rebuild electron --foreground-scripts
+          if ($LASTEXITCODE -ne 0) { throw 'Electron runtime download failed.' }
+          npm rebuild electron-winstaller --foreground-scripts
+          if ($LASTEXITCODE -ne 0) { throw 'electron-winstaller helper setup failed.' }
+          if (!(Test-Path -LiteralPath 'node_modules/electron/dist/electron.exe')) {
+            throw 'Electron runtime executable is missing after rebuild.'
+          }
+
+      - name: Build and publish NSIS installer plus update metadata
+        shell: pwsh
+        run: |
+          npm run release:win
+          if ($LASTEXITCODE -ne 0) { throw 'electron-builder publish failed.' }
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
