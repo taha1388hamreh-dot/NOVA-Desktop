@@ -1,15 +1,15 @@
 name: NOVA Windows Release
 
-"on":
+on:
   push:
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'NOVA version to build (for example 1.0.1)'
+        description: 'NOVA version to build (for example 1.0.2)'
         required: true
-        default: '1.0.1'
+        default: '1.0.2'
         type: string
 
 permissions:
@@ -51,6 +51,7 @@ jobs:
           npm --version
 
       - name: Set app version from tag or manual input
+        id: version
         shell: pwsh
         run: |
           if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
@@ -69,7 +70,28 @@ jobs:
           $package = Get-Content -LiteralPath $packagePath -Raw -Encoding UTF8 | ConvertFrom-Json
           $package.version = $version
           $package | ConvertTo-Json -Depth 50 | Set-Content -LiteralPath $packagePath -Encoding UTF8
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
           Write-Host "Building NOVA version $version"
+
+      - name: Create or reuse one draft GitHub Release
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.version.outputs.tag }}'
+          $version = '${{ steps.version.outputs.version }}'
+          $existingDraft = gh release view $tag --json isDraft --jq .isDraft 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            if ($existingDraft.Trim() -ne 'true') {
+              throw "Release $tag is already published. Use a new version number."
+            }
+            Write-Host "Reusing existing draft release $tag"
+          } else {
+            gh release create $tag --draft --title "NOVA $version" --notes "NOVA Windows release $version" --target $env:GITHUB_SHA
+            if ($LASTEXITCODE -ne 0) { throw "Could not create draft release $tag." }
+            Write-Host "Created draft release $tag"
+          }
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Install project dependencies
         shell: pwsh
@@ -88,21 +110,58 @@ jobs:
       - name: Download the Electron runtime explicitly
         shell: pwsh
         run: |
-          # Official Electron installer command; must run from the project root.
           npx install-electron --no
           if ($LASTEXITCODE -ne 0) { throw 'The install-electron command failed.' }
           $electronExe = Join-Path $env:GITHUB_WORKSPACE 'node_modules/electron/dist/electron.exe'
           if (!(Test-Path -LiteralPath $electronExe)) {
-            Write-Host 'Electron package files:'
-            Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'node_modules/electron') -Force | Format-Table Name, Length
-            throw 'Electron runtime executable is still missing after install-electron.'
+            throw 'Electron runtime executable is missing after install-electron.'
           }
           Write-Host "Electron runtime ready: $electronExe"
 
-      - name: Build and publish NSIS installer plus update metadata
+      - name: Build installer and update metadata without publishing
         shell: pwsh
         run: |
-          npm run release:win
-          if ($LASTEXITCODE -ne 0) { throw 'electron-builder publish failed.' }
+          npx electron-builder --win nsis --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { throw 'electron-builder build failed.' }
+          $version = '${{ steps.version.outputs.version }}'
+          $setup = Join-Path $env:GITHUB_WORKSPACE "dist/NOVA-Setup-$version-x64.exe"
+          $blockmap = "$setup.blockmap"
+          $latest = Join-Path $env:GITHUB_WORKSPACE 'dist/latest.yml'
+          foreach ($file in @($setup, $blockmap, $latest)) {
+            if (!(Test-Path -LiteralPath $file)) { throw "Required update file is missing: $file" }
+          }
+          Write-Host 'Installer and both updater metadata files are ready.'
+
+      - name: Upload all updater files to the same draft release
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.version.outputs.tag }}'
+          $version = '${{ steps.version.outputs.version }}'
+          $setup = Join-Path $env:GITHUB_WORKSPACE "dist/NOVA-Setup-$version-x64.exe"
+          $blockmap = "$setup.blockmap"
+          $latest = Join-Path $env:GITHUB_WORKSPACE 'dist/latest.yml'
+          gh release upload $tag $setup $blockmap $latest --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Could not upload all assets to $tag." }
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify assets and publish the release
+        shell: pwsh
+        run: |
+          $tag = '${{ steps.version.outputs.tag }}'
+          $version = '${{ steps.version.outputs.version }}'
+          $assets = gh release view $tag --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { throw "Could not read assets for $tag." }
+          $required = @(
+            "NOVA-Setup-$version-x64.exe",
+            "NOVA-Setup-$version-x64.exe.blockmap",
+            'latest.yml'
+          )
+          foreach ($name in $required) {
+            if ($assets -notcontains $name) { throw "Release $tag is missing required asset: $name" }
+          }
+          gh release edit $tag --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "Could not publish release $tag." }
+          Write-Host "Release $tag is published with all updater assets in one release."
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
