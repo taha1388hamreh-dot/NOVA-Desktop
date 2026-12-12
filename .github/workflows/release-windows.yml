@@ -1,9 +1,16 @@
 name: NOVA Windows Release
 
-on:
+"on":
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'NOVA version to build (for example 1.0.1)'
+        required: true
+        default: '1.0.1'
+        type: string
 
 permissions:
   contents: write
@@ -43,14 +50,21 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Could not install npm 11.' }
           npm --version
 
-      - name: Set app version from release tag
+      - name: Set app version from tag or manual input
         shell: pwsh
         run: |
-          $tag = '${{ github.ref_name }}'
-          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
-            throw "Invalid release tag: $tag. Expected vMAJOR.MINOR.PATCH."
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $version = '${{ inputs.version }}'
+          } else {
+            $tag = '${{ github.ref_name }}'
+            if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+              throw "Invalid release tag: $tag. Expected vMAJOR.MINOR.PATCH."
+            }
+            $version = $Matches[1]
           }
-          $version = $Matches[1]
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Invalid version: $version. Expected MAJOR.MINOR.PATCH."
+          }
           $packagePath = Join-Path $env:GITHUB_WORKSPACE 'package.json'
           $package = Get-Content -LiteralPath $packagePath -Raw -Encoding UTF8 | ConvertFrom-Json
           $package.version = $version
@@ -63,20 +77,27 @@ jobs:
           npm install --include=dev --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) { throw 'npm install failed.' }
 
-      - name: Approve and rebuild required install scripts
+      - name: Approve helper install scripts
         shell: pwsh
         run: |
           npm install-scripts approve electron
           if ($LASTEXITCODE -ne 0) { throw 'Could not approve Electron install script.' }
           npm install-scripts approve electron-winstaller
           if ($LASTEXITCODE -ne 0) { throw 'Could not approve electron-winstaller install script.' }
-          npm rebuild electron --foreground-scripts
-          if ($LASTEXITCODE -ne 0) { throw 'Electron runtime download failed.' }
-          npm rebuild electron-winstaller --foreground-scripts
-          if ($LASTEXITCODE -ne 0) { throw 'electron-winstaller helper setup failed.' }
-          if (!(Test-Path -LiteralPath 'node_modules/electron/dist/electron.exe')) {
-            throw 'Electron runtime executable is missing after rebuild.'
+
+      - name: Download the Electron runtime explicitly
+        shell: pwsh
+        run: |
+          # Official Electron installer command; must run from the project root.
+          npx install-electron --no
+          if ($LASTEXITCODE -ne 0) { throw 'The install-electron command failed.' }
+          $electronExe = Join-Path $env:GITHUB_WORKSPACE 'node_modules/electron/dist/electron.exe'
+          if (!(Test-Path -LiteralPath $electronExe)) {
+            Write-Host 'Electron package files:'
+            Get-ChildItem -LiteralPath (Join-Path $env:GITHUB_WORKSPACE 'node_modules/electron') -Force | Format-Table Name, Length
+            throw 'Electron runtime executable is still missing after install-electron.'
           }
+          Write-Host "Electron runtime ready: $electronExe"
 
       - name: Build and publish NSIS installer plus update metadata
         shell: pwsh
